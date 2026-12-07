@@ -46,10 +46,14 @@ label{font-size:13px;font-weight:bold}
 .status{font-size:12px;font-weight:bold;color:var(--green)}
 .error{color:var(--red);font-size:12px}
 #conn{background:var(--red);color:white;padding:10px;border-radius:8px;margin-bottom:12px;font-size:13px}
+.sync{position:absolute;top:18px;left:18px;font-size:12px;font-weight:bold;padding:8px 12px;border-radius:20px;color:white;z-index:10}
+.sync.on{background:var(--green)}
+.sync.off{background:var(--red)}
 .download-btn{position:absolute;top:18px;right:18px;background:var(--gold);color:var(--navy);border:0;border-radius:8px;padding:10px 14px;font-size:13px;font-weight:bold;display:none;z-index:10}
 .download-btn:hover{opacity:.9}
 .download-btn.visible{display:block}
 @media(max-width:480px){
+ .sync{position:static;display:inline-block;margin-bottom:10px}
  header h1{font-size:22px}
  .now-btn{padding:12px 8px;font-size:11px}
  .download-btn{position:static;display:none;width:100%;margin:10px 0 0}
@@ -61,9 +65,10 @@ label{font-size:13px;font-weight:bold}
 <body>
 
 <header>
+ <div id="sync" class="sync off">● Offline</div>
  <h1>Reception's Checklist</h1>
  <p>NORRÖNA · CREW MANAGEMENT</p>
- <button id="downloadBtn" class="download-btn" onclick="downloadLog()">⬇ Download log</button>
+ <button id="downloadBtn" class="download-btn visible" onclick="downloadLog()">⬇ Download log</button>
 </header>
 
 <main>
@@ -154,6 +159,8 @@ label{font-size:13px;font-weight:bold}
   <p class="time-help">24-hour format · Example: 14:30</p>
   <label>Task</label>
   <textarea id="maintenanceTask" placeholder="Describe the task"></textarea>
+  <label>Initials</label>
+  <input id="maintenanceInitials" maxlength="6" placeholder="e.g. JD" autocomplete="off">
   <p id="timeError" class="error"></p>
   <button class="action" onclick="addMaintenance()">+ Add Task</button>
   <h3>Open Tasks</h3>
@@ -164,6 +171,7 @@ label{font-size:13px;font-weight:bold}
 </section>
 </main>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script type="module">
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {getFirestore,collection,doc,addDoc,setDoc,updateDoc,deleteDoc,getDocs,query,where,onSnapshot,runTransaction}
@@ -189,7 +197,7 @@ const db=getFirestore(initializeApp(firebaseConfig));
 
 const days=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
 const $=id=>document.getElementById(id);
-let currentSection="",selectedWeek="current",selectedDay="Monday",manager=false;
+let currentSection="",selectedWeek="current",selectedDay=days[(new Date().getDay()+6)%7],manager=false;
 let employeeName="Employee",recurringCache=[],taskCache=[],maintCache=[];
 let unsubTasks=null,unsubMaint=null,loadToken=0;
 
@@ -201,10 +209,22 @@ function connError(e){
 }
 
 /* Live listeners that are always on */
-onSnapshot(doc(db,"settings","main"),s=>{
+let serverOk=false;
+function updateSync(){
+ const on=navigator.onLine&&serverOk;
+ $("sync").className="sync "+(on?"on":"off");
+ $("sync").textContent=on?"● Online":"● Offline";
+ if(on)$("conn").classList.add("hidden");
+}
+window.addEventListener("online",updateSync);
+window.addEventListener("offline",updateSync);
+
+onSnapshot(doc(db,"settings","main"),{includeMetadataChanges:true},s=>{
+ serverOk=!s.metadata.fromCache;
+ updateSync();
  employeeName=(s.exists()&&s.data().employeeName)||"Employee";
  const inp=$("employeeName"); if(inp&&document.activeElement!==inp)inp.value=s.exists()?(s.data().employeeName||""):"";
-},connError);
+},e=>{serverOk=false;updateSync();connError(e);});
 
 onSnapshot(collection(db,"recurring"),s=>{
  recurringCache=s.docs.map(d=>({docId:d.id,...d.data()})).sort((a,b)=>(a.created||0)-(b.created||0));
@@ -241,6 +261,7 @@ function hideAll(){
 function home(){
  stopListeners();
  hideAll();
+ $("downloadBtn").classList.add("visible");
  currentSection="";
  $("home").classList.remove("hidden");
 }
@@ -257,7 +278,6 @@ function openSection(id){
  }
  if(["handy","plumber","housekeeping"].includes(id)){
   $("maintenance").classList.remove("hidden");
-  $("downloadBtn").classList.add("visible");
   loadMaintenance();
  }
 }
@@ -389,8 +409,14 @@ async function addRecurring(){
  const text=input.value.trim();
  if(!text)return;
  input.value="";
- try{await addDoc(collection(db,"recurring"),{type,day,text,created:Date.now()});}
- catch(e){connError(e);}
+ try{
+  const ref=await addDoc(collection(db,"recurring"),{type,day,text,created:Date.now()});
+  // weeks that are already generated don't pick up new recurring tasks, so add it to the current week as well
+  const week=weekStart(0);
+  await setDoc(doc(db,"tasks",type+"_"+week+"_"+ref.id),{
+   list:type,week,day,text,done:false,completedAt:null,completedBy:"",created:Date.now()
+  });
+ }catch(e){connError(e);}
 }
 
 function renderRecurring(){
@@ -401,7 +427,11 @@ function renderRecurring(){
   <button class="delete" onclick="deleteRecurring('${t.docId}')">×</button></div>`).join("");
 }
 
-function deleteRecurring(id){deleteDoc(doc(db,"recurring",id)).catch(connError);}
+function deleteRecurring(id){
+ const r=recurringCache.find(x=>x.docId===id);
+ deleteDoc(doc(db,"recurring",id)).catch(connError);
+ if(r)deleteDoc(doc(db,"tasks",r.type+"_"+weekStart(0)+"_"+id)).catch(connError);
+}
 
 async function renderManager(){
  renderRecurring();
@@ -434,14 +464,16 @@ async function addMaintenance(){
  const task=$("maintenanceTask").value.trim();
  const error=$("timeError");
  error.textContent="";
- if(!received||!task){error.textContent="Received at and Task are required.";return;}
+ const initials=$("maintenanceInitials").value.trim().toUpperCase();
+ if(!received||!task||!initials){error.textContent="Received at, Task and Initials are required.";return;}
  if(!validTime(received)){error.textContent="Received at must use 24-hour format HH:MM.";return;}
  $("received").value="";
  $("maintenanceTask").value="";
+ $("maintenanceInitials").value="";
  try{
   await addDoc(collection(db,"maintenance"),{
-   type:currentSection,received,task,called:"",
-   date:new Date().toISOString(),createdBy:employeeName,status:"Open"
+   type:currentSection,received,task,initials,called:"",
+   date:new Date().toISOString(),createdBy:initials,status:"Open"
   });
  }catch(e){connError(e);}
 }
@@ -459,7 +491,7 @@ function maintenanceCard(t,solved){
  <b>${escapeHTML(t.task)}</b>
  <p class="small">Received: ${escapeHTML(t.received)} · Called: ${escapeHTML(t.called||"Not recorded")}</p>
  <p class="small">Created: ${new Date(t.date).toLocaleString("en-GB")}</p>
- <p class="small">Created by: ${escapeHTML(t.createdBy||"Employee")}</p>
+ <p class="small">Initials: ${escapeHTML(t.initials||t.createdBy||"-")}</p>
  ${solved?
  `<p class="small">Solved: ${new Date(t.solvedAt).toLocaleString("en-GB")}
  <br>Completed by: ${escapeHTML(t.solvedBy||"Employee")}</p>
@@ -475,26 +507,31 @@ function solveTask(id){
  }).catch(connError);
 }
 
-/* DOWNLOAD LOG AS EXCEL (CSV) */
-function downloadLog(){
- const titles={handy:"Handy_Man",plumber:"Plumber_VVS",housekeeping:"Housekeeping"};
- const today=localDate(new Date());
- const recs=maintCache.filter(t=>localDate(new Date(t.date))===today);
- if(!recs.length){alert("No tasks found for today.");return;}
- const headers=["Status","Task","Received at","Called at","Created","Created by","Solved at","Completed by"];
- const rows=recs.map(t=>[
-  t.status,t.task,t.received,t.called||"",
-  new Date(t.date).toLocaleString("en-GB"),t.createdBy||"",
-  t.solvedAt?new Date(t.solvedAt).toLocaleString("en-GB"):"",t.solvedBy||""
- ]);
- let csv="\uFEFF"+headers.join(";")+"\n";
- rows.forEach(r=>{csv+=r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(";")+"\n";});
- const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8;"}));
- const a=document.createElement("a");
- a.href=url;
- a.download=`${titles[currentSection]}_log_${today}.csv`;
- document.body.appendChild(a);a.click();document.body.removeChild(a);
- URL.revokeObjectURL(url);
+/* DOWNLOAD LOG (one Excel file, one tab per folder) */
+async function downloadLog(){
+ if(!window.XLSX){alert("Excel library could not be loaded. Check internet connection.");return;}
+ const now=new Date();
+ const start=new Date(now.getFullYear(),now.getMonth(),now.getDate());
+ const end=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1);
+ try{
+  const snap=await getDocs(query(collection(db,"maintenance"),
+   where("date",">=",start.toISOString()),where("date","<",end.toISOString())));
+  const all=snap.docs.map(d=>d.data()).sort((a,b)=>a.date<b.date?-1:1);
+  if(!all.length){alert("No tasks found for today.");return;}
+  const headers=["Status","Task","Initials","Received at","Called at","Created","Solved at","Completed by"];
+  const wb=XLSX.utils.book_new();
+  [["handy","Handy Man"],["plumber","Plumber (VVS)"],["housekeeping","Housekeeping"]].forEach(([k,name])=>{
+   const rows=all.filter(t=>t.type===k).map(t=>[
+    t.status,t.task,t.initials||t.createdBy||"",t.received,t.called||"",
+    new Date(t.date).toLocaleString("en-GB"),
+    t.solvedAt?new Date(t.solvedAt).toLocaleString("en-GB"):"",t.solvedBy||""
+   ]);
+   const ws=XLSX.utils.aoa_to_sheet([headers,...rows]);
+   ws["!cols"]=[{wch:10},{wch:45},{wch:10},{wch:12},{wch:12},{wch:20},{wch:20},{wch:16}];
+   XLSX.utils.book_append_sheet(wb,ws,name);
+  });
+  XLSX.writeFile(wb,"Maintenance_log_"+localDate(now)+".xlsx");
+ }catch(e){connError(e);}
 }
 
 function escapeHTML(s){
