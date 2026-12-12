@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
+<head><meta name="MSRAI_Label_c3feb43e-95d4-42a1-ae97-85d136991a95_AI_Disclosure" content="Made with AI">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reception's Checklist - Norröna</title>
@@ -183,9 +183,10 @@ input::placeholder,textarea::placeholder{color:#8fa9bd}
    <input id="received" class="time-input" type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM">
    <button class="now-btn" onclick="setCurrentTime('received')">Use Current Time</button>
   </div>
-  <p class="time-help">24-hour format · Example: 14:30</p>
-  <label>Task</label>
-  <textarea id="maintenanceTask" placeholder="Describe the task"></textarea>
+  <p class="time-help">24-hour format · Example: 14:30</p>    <label for="maintenancePlace">Place/Cabin <span aria-hidden="true">*</span></label>
+    <input id="maintenancePlace" type="text" maxlength="100" placeholder="e.g. Cabin 512 or Reception" required autocomplete="off">
+    <label>Task</label>
+    <textarea id="maintenanceTask" placeholder="Describe the task"></textarea>
   <label>Initials</label>
   <input id="maintenanceInitials" maxlength="6" placeholder="e.g. JD" autocomplete="off">
   <p id="timeError" class="error"></p>
@@ -476,37 +477,52 @@ async function renderManager(){
  }catch(e){connError(e);}
 }
 $("managerType").onchange=renderRecurring;
-$("managerDay").onchange=renderRecurring;
-
-/* HANDY MAN / PLUMBER / HOUSEKEEPING */
+$("managerDay").onchange=renderRecurring;  /* HANDY MAN / PLUMBER / HOUSEKEEPING */
+  // Remove maintenance requests more than 48 hours after creation.
+  // This runs while the app is open; a server-side scheduled job is needed
+  // for guaranteed deletion when every browser is closed.
+  const MAINT_RETENTION_MS=48*60*60*1000;
+  let maintenanceCleanupRunning=false;
+  async function cleanupOldMaintenance(){
+   if(maintenanceCleanupRunning||!navigator.onLine)return;
+   maintenanceCleanupRunning=true;
+   try{
+    const cutoff=new Date(Date.now()-MAINT_RETENTION_MS).toISOString();
+    const snap=await getDocs(query(collection(db,"maintenance"),where("date","<",cutoff)));
+    for(const item of snap.docs){
+     await deleteDoc(doc(db,"maintenance",item.id));
+    }
+   }catch(e){connError(e);}
+   finally{maintenanceCleanupRunning=false;}
+  }
+  cleanupOldMaintenance();
+  setInterval(cleanupOldMaintenance,15*60*1000);
+  window.addEventListener("online",cleanupOldMaintenance);
 function loadMaintenance(){
- stopListeners();
- maintCache=[];
- renderMaintenance();
+ stopListeners();   maintCache=[];
+   cleanupOldMaintenance();
+   renderMaintenance();
  unsubMaint=onSnapshot(
   query(collection(db,"maintenance"),where("type","==",currentSection)),
-  s=>{
-   maintCache=s.docs.map(d=>({docId:d.id,...d.data()})).filter(t=>!t.archived).sort((a,b)=>(a.date<b.date?-1:1));
+  s=>{     maintCache=s.docs.map(d=>({docId:d.id,...d.data()})).filter(t=>!t.archived && Number.isFinite(Date.parse(t.date)) && Date.parse(t.date)>=Date.now()-MAINT_RETENTION_MS).sort((a,b)=>(a.date<b.date?-1:1));
    renderMaintenance();
   },connError);
 }
 
 async function addMaintenance(){
- const received=$("received").value.trim();
- const task=$("maintenanceTask").value.trim();
+ const received=$("received").value.trim();   const task=$("maintenanceTask").value.trim();
+   const place=$("maintenancePlace").value.trim();
  const error=$("timeError");
  error.textContent="";
- const initials=$("maintenanceInitials").value.trim().toUpperCase();
- if(!received||!task||!initials){error.textContent="Received at, Task and Initials are required.";return;}
+ const initials=$("maintenanceInitials").value.trim().toUpperCase();   if(!received||!place||!task||!initials){error.textContent="Received at, Place/Cabin, Task and Initials are required.";if(!place)$("maintenancePlace").focus();return;}
  if(!validTime(received)){error.textContent="Received at must use 24-hour format HH:MM.";return;}
- $("received").value="";
- $("maintenanceTask").value="";
- $("maintenanceInitials").value="";
- try{
-  await addDoc(collection(db,"maintenance"),{
-   type:currentSection,received,task,initials,called:"",
-   date:new Date().toISOString(),createdBy:initials,status:"Open"
-  });
+ $("received").value="";   try{
+  await addDoc(collection(db,"maintenance"),{     type:currentSection,received,place,task,initials,called:"",     date:new Date().toISOString(),createdBy:initials,status:"Open"
+    });
+    $("received").value="";
+    $("maintenancePlace").value="";
+    $("maintenanceTask").value="";
+    $("maintenanceInitials").value="";
  }catch(e){connError(e);}
 }
 
@@ -519,8 +535,8 @@ function renderMaintenance(){
 
 function maintenanceCard(t,solved){
  return `
- <div class="record">
- <b>${escapeHTML(t.task)}</b>
+ <div class="record">   <b>${escapeHTML(t.task)}</b>
+   <p class="small">Place/Cabin: ${escapeHTML(t.place||"Not recorded")}</p>
  <p class="small">Received: ${escapeHTML(t.received)} · Called: ${escapeHTML(t.called||"Not recorded")}</p>
  <p class="small">Created: ${new Date(t.date).toLocaleString("en-GB")}</p>
  <p class="small">Initials: ${escapeHTML(t.initials||t.createdBy||"-")}</p>
@@ -549,17 +565,14 @@ async function downloadLog(){
   const snap=await getDocs(query(collection(db,"maintenance"),
    where("date",">=",start.toISOString()),where("date","<",end.toISOString())));
   const all=snap.docs.map(d=>d.data()).sort((a,b)=>a.date<b.date?-1:1);
-  if(!all.length){alert("No tasks found for today.");return;}
-  const headers=["Status","Task","Initials","Received at","Called at","Created","Solved at","Completed by"];
+  if(!all.length){alert("No tasks found for today.");return;}    const headers=["Status","Task","Place/Cabin","Initials","Received at","Called at","Created","Solved at","Completed by"];
   const wb=XLSX.utils.book_new();
   [["handy","Handy Man"],["plumber","Plumber (VVS)"],["housekeeping","Housekeeping"]].forEach(([k,name])=>{
-   const rows=all.filter(t=>t.type===k).map(t=>[
-    t.status,t.task,t.initials||t.createdBy||"",t.received,t.called||"",
+   const rows=all.filter(t=>t.type===k).map(t=>[      t.status,t.task,t.place||"",t.initials||t.createdBy||"",t.received,t.called||"",
     new Date(t.date).toLocaleString("en-GB"),
     t.solvedAt?new Date(t.solvedAt).toLocaleString("en-GB"):"",t.solvedBy||""
    ]);
-   const ws=XLSX.utils.aoa_to_sheet([headers,...rows]);
-   ws["!cols"]=[{wch:10},{wch:45},{wch:10},{wch:12},{wch:12},{wch:20},{wch:20},{wch:16}];
+   const ws=XLSX.utils.aoa_to_sheet([headers,...rows]);     ws["!cols"]=[{wch:10},{wch:45},{wch:22},{wch:10},{wch:12},{wch:12},{wch:20},{wch:20},{wch:16}];
    XLSX.utils.book_append_sheet(wb,ws,name);
   });
   XLSX.writeFile(wb,"Maintenance_log_"+localDate(now)+".xlsx");
